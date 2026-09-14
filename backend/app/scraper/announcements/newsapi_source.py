@@ -1,6 +1,8 @@
 import requests
-import uuid
 from datetime import datetime
+
+from app.scraper.announcements.id_utils import make_stable_id
+
 
 def fetch_newsapi_source(source: dict) -> list:
     if not source.get("api_key"):
@@ -9,12 +11,12 @@ def fetch_newsapi_source(source: dict) -> list:
 
     url = "https://newsapi.org/v2/everything"
     params = {
-    "q": source["query"],
-    "language": "en",
-    "sortBy": "publishedAt",
-    "pageSize": 100, 
-    "apiKey": source["api_key"]
-     }
+        "q": source["query"],
+        "language": "en",
+        "sortBy": "publishedAt",
+        "pageSize": 100,
+        "apiKey": source["api_key"]
+    }
 
     try:
         response = requests.get(url, params=params, timeout=10)
@@ -26,11 +28,13 @@ def fetch_newsapi_source(source: dict) -> list:
 
     results = []
     for article in articles:
+        article_url = article.get("url", "")
+        title = article.get("title", "")
         results.append({
-            "id": str(uuid.uuid4()),
+            "id": make_stable_id(article_url, title),
             "source": source["name"],
-            "title": article.get("title"),
-            "url": article.get("url"),
+            "title": title,
+            "url": article_url,
             "published": article.get("publishedAt", ""),
             "raw_text": article.get("description") or "",
             "scraped_at": datetime.now()

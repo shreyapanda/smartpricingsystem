@@ -1,10 +1,12 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-import os
-from datetime import datetime, timedelta
+import sys
 import asyncio
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from datetime import datetime
+import asyncio
+from app.database import init_db
 from app.routes import scraper_routes
 from app.scheduler.job_scheduler import scheduler
 from app.utils.logger import logger
@@ -26,6 +28,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # Include routes
 app.include_router(scraper_routes.router, prefix="/api", tags=["Scraper"])
 app.include_router(announcement_router, prefix="/api", tags=["Announcements"])
@@ -34,6 +37,7 @@ app.include_router(announcement_router, prefix="/api", tags=["Announcements"])
 @app.on_event("startup")
 async def startup_event():
     logger.info("Starting Flight Fare Intelligence API")
+    init_db()
     scheduler.start()
     logger.info("Scheduler started")
 

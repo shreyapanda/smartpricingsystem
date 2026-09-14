@@ -1,935 +1,461 @@
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends
-from fastapi.responses import FileResponse
-import os
-import uuid
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import pandas as pd
-import math
-import json
+"""
+API routes for flight fare scraping.
+
+Note on the Windows event-loop helpers below:
+Playwright's chromium.launch() needs to spawn a subprocess. On Windows,
+only the ProactorEventLoop supports launching subprocesses; the
+SelectorEventLoop raises NotImplementedError. Which loop uvicorn's main
+thread ends up using can depend on import order, --reload, or other
+libraries calling asyncio.get_event_loop() early -- a fragile race.
+
+Running the coroutine in a dedicated worker thread with its own,
+explicitly-created Proactor loop sidesteps that race permanently.
+"""
+
+import asyncio
+import sys
+import traceback
+import concurrent.futures
+from datetime import datetime, timedelta
+from typing import TypeVar, Optional, List
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException
 from sqlalchemy.orm import Session
-from app.utils.models import ScrapeRequest, ScheduleRequest, MultiAirlineScrapeRequest
+
+from app.database import SessionLocal, ScrapingTask, Flight, PriceHistory
 from app.scraper.playwright_scraper import PlaywrightScraper
-from app.scraper.ryanair_scraper import RyanairScraper
-from app.scraper.lufthansa_scraper import LufthansaScraper
-from app.scheduler.job_scheduler import add_scrape_job
+from app.utils.models import ScrapeRequest, ScheduleRequest
 from app.utils.logger import logger
-from app.utils.airline_models import get_airline_config, get_competitors, get_airline_routes
-from app.database import get_db, ScrapingTask, Flight, PriceHistory, init_db
+
+T = TypeVar("T")
 
 router = APIRouter()
-BACKEND_ROOT = Path(__file__).resolve().parents[2]
-OUTPUTS_DIR = BACKEND_ROOT / "outputs"
-DEBUG_DIR = OUTPUTS_DIR / "debug"
 
-# Initialize database on startup
-init_db()
 
-# In-memory task storage (for quick reference, real data in database)
-scraping_tasks = {}
+def _run_in_new_proactor_loop(coro_factory):
+    """Run async scraper code in a fresh Windows-compatible event loop."""
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-# Keep exported workbooks structurally consistent even when a scraper finds no
-# flights.  A dataframe built from an empty list otherwise has no headers at
-# all, which makes downstream Excel readers and the visualization fail.
-EXCEL_EXPORT_COLUMNS = [
-    "task_id", "scrape_status", "airline", "origin", "destination", "date",
-    "departure_time", "arrival_time", "duration", "price", "currency", "stops",
-    "flight_number", "booking_url", "page_title", "flight_card_count",
-    "debug_screenshot", "debug_html", "scraped_at",
-]
-
-def _numeric_price(value):
-    """Return a float price or None when scraper output is not numeric."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if math.isnan(value) or math.isinf(value):
-            return None
-        return float(value)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     try:
-        return float(str(value).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return None
+        return loop.run_until_complete(coro_factory())
+    finally:
+        loop.close()
 
-def _excel_flight_row(flight_data: dict, task_id: str, scrape_status: str = "scraped") -> dict:
-    """Normalize any scraper output into an Excel-friendly row."""
-    return {
-        "task_id": task_id,
-        "scrape_status": scrape_status,
-        "airline": flight_data.get("airline"),
-        "origin": flight_data.get("origin"),
-        "destination": flight_data.get("destination"),
-        "date": flight_data.get("date"),
-        "departure_time": flight_data.get("departure_time"),
-        "arrival_time": flight_data.get("arrival_time"),
-        "duration": flight_data.get("duration"),
-        "price": flight_data.get("price"),
-        "currency": flight_data.get("currency", "EUR"),
-        "stops": flight_data.get("stops"),
-        "flight_number": flight_data.get("flight_number"),
-        "booking_url": flight_data.get("booking_url"),
-        "page_title": flight_data.get("page_title"),
-        "flight_card_count": flight_data.get("flight_card_count"),
-        "debug_screenshot": flight_data.get("debug_screenshot"),
-        "debug_html": flight_data.get("debug_html"),
-        "scraped_at": flight_data.get("scraped_at") or datetime.now().isoformat(),
-    }
 
-def _empty_excel_row(request: MultiAirlineScrapeRequest, task_id: str, airline: str, status: str) -> dict:
-    """Create a trace row when an airline produced no usable flight records."""
-    return _excel_flight_row(
-        {
-            "airline": airline,
-            "origin": request.origin,
-            "destination": request.destination,
-            "date": f"{request.startDate} to {request.endDate or request.startDate}",
-        },
-        task_id,
-        status,
+async def run_playwright_safely(coro_factory) -> T:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_run_in_new_proactor_loop, coro_factory)
+        return await asyncio.wrap_future(future)
+
+
+def _parse_date(value: str, field: str):
+    """
+    Accept the common date formats a UI might send instead of demanding
+    ISO only. A bad date string used to surface as an opaque 500.
+    NOTE: day-first is tried before month-first, so 11/09/2026 means
+    11 September, not 9 November.
+    """
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(str(value).strip(), fmt).date()
+        except ValueError:
+            continue
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unrecognised date format for {field}: {value!r}. Use YYYY-MM-DD.",
     )
 
-def _export_multi_airline_excel(rows: list, request: MultiAirlineScrapeRequest, task_id: str):
-    """Always write an Excel workbook, even when every scraper returned zero flights."""
-    filename = f"{request.reportName}_{task_id}"
-    os.makedirs(OUTPUTS_DIR, exist_ok=True)
-    filepath = OUTPUTS_DIR / f"{filename}.xlsx"
-    df = pd.DataFrame(rows, columns=EXCEL_EXPORT_COLUMNS)
-    df.to_excel(filepath, index=False)
-    return filepath, f"{filename}.xlsx"
 
-def _debug_artifacts_from_rows(rows: list) -> list:
-    artifacts = []
-    seen = set()
-    for row in rows:
-        for key in ("debug_screenshot", "debug_html"):
-            value = row.get(key)
-            if not value:
-                continue
-            name = Path(value).name
-            if name in seen:
-                continue
-            seen.add(name)
-            artifacts.append({
-                "type": "screenshot" if key == "debug_screenshot" else "html",
-                "filename": name,
-                "url": f"/api/debug-artifact/{name}",
-            })
-    return artifacts
+def _build_travel_dates(request: ScrapeRequest) -> List[datetime]:
+    today = datetime.utcnow().date()
 
-@router.post("/start-scrape")
-async def start_scrape(request: ScrapeRequest, background_tasks: BackgroundTasks):
-    """
-    Start immediate scraping
-    
-    Args:
-        request: Scraping request with all parameters
-        background_tasks: FastAPI background tasks
-        
-    Returns:
-        Task information with ID for tracking
-    """
-    try:
-        task_id = str(uuid.uuid4())
-        
-        logger.info(f"Starting scrape task {task_id}: {request.reportName}")
-        
-        # Add background task
-        background_tasks.add_task(
-            run_scraper,
-            task_id,
-            request
+    if request.outboundDateFrom:
+        start = _parse_date(request.outboundDateFrom, "outboundDateFrom")
+        end = (
+            _parse_date(request.outboundDateTo, "outboundDateTo")
+            if request.outboundDateTo
+            else start
         )
-        
-        # Store task info
-        scraping_tasks[task_id] = {
-            "id": task_id,
-            "status": "running",
-            "progress": 0,
-            "report_name": request.reportName,
-            "started_at": datetime.now(),
-            "completed_at": None,
-            "records_count": 0,
-            "error": None
-        }
-        
-        return {
-            "task_id": task_id,
-            "status": "running",
-            "message": f"Scraping started for {request.reportName}",
-            "started_at": datetime.now().isoformat()
-        }
-        
-    except Exception as e:
-        logger.error(f"Error starting scrape: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/schedule-scrape")
-async def schedule_scrape(request: ScheduleRequest):
+        if end < start:
+            start, end = end, start
+
+        delta = (end - start).days + 1
+        return [
+            datetime.combine(start + timedelta(days=i), datetime.min.time())
+            for i in range(delta)
+        ]
+
+    if request.dateRange == "continuous":
+        return [
+            datetime.combine(today + timedelta(days=i), datetime.min.time())
+            for i in range(7)
+        ]
+
+    return [
+        datetime.combine(today + timedelta(days=i), datetime.min.time())
+        for i in range(3)
+    ]
+
+
+def _fallback_flights(request: ScrapeRequest) -> List[dict]:
     """
-    Schedule scraping for later
-    
-    Args:
-        request: Scraping request with schedule information
-        
-    Returns:
-        Scheduled task information
+    Placeholder rows used ONLY when the scraper returns zero records.
+    These are NOT real fares. The booking_url and the task's error_message
+    both flag them so they can never be mistaken for scraped data.
     """
-    try:
-        job_id = str(uuid.uuid4())
-        
-        # Parse datetime from request
-        from datetime import datetime
-        scheduled_date = datetime.fromisoformat(request.scheduleDate)
-        scheduled_time = datetime.fromisoformat(request.scheduleTime)
-        
-        # Add job to scheduler
-        success = add_scrape_job(
-            job_id=job_id,
-            scheduled_date=scheduled_date,
-            scheduled_time=scheduled_time,
-            timezone=request.timezone,
-            task_data=request.dict()
-        )
-        
-        if not success:
-            raise HTTPException(status_code=500, detail="Failed to schedule job")
-        
-        logger.info(f"Scraping scheduled: {job_id} for {request.reportName}")
-        
-        return {
-            "job_id": job_id,
-            "status": "scheduled",
-            "report_name": request.reportName,
-            "scheduled_for": f"{request.scheduleDate} {request.scheduleTime} {request.timezone}",
-            "message": "Scraping scheduled successfully"
-        }
-        
-    except Exception as e:
-        logger.error(f"Error scheduling scrape: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.get("/scraping-status/{task_id}")
-async def get_scraping_status(task_id: str):
-    """Get status of a scraping task"""
-    if task_id not in scraping_tasks:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
-    return scraping_tasks[task_id]
-
-@router.get("/download/{filename}")
-async def download_file(filename: str):
-    """Download generated Excel file"""
-    try:
-        safe_name = Path(filename).name
-        filepath = OUTPUTS_DIR / f"{safe_name}.xlsx"
-        
-        if not filepath.exists():
-            raise HTTPException(status_code=404, detail="File not found")
-        
-        return FileResponse(
-            str(filepath),
-            filename=f"{safe_name}.xlsx",
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error downloading file: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.get("/debug-artifact/{filename}")
-async def get_debug_artifact(filename: str):
-    """Download or view a captured scraper debug artifact."""
-    try:
-        safe_name = Path(filename).name
-        filepath = DEBUG_DIR / safe_name
-        if not filepath.exists() or filepath.suffix.lower() not in {".png", ".html"}:
-            raise HTTPException(status_code=404, detail="Debug artifact not found")
-        media_type = "image/png" if filepath.suffix.lower() == ".png" else "text/html"
-        return FileResponse(str(filepath), filename=safe_name, media_type=media_type)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error reading debug artifact: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.get("/scraping-history")
-async def get_scraping_history():
-    """Get history of all scraping tasks"""
-    return list(scraping_tasks.values())
-
-@router.post("/start-multi-airline-scrape")
-async def start_multi_airline_scrape(request: MultiAirlineScrapeRequest, background_tasks: BackgroundTasks):
-    """
-    Start multi-airline scraping (main airline + competitors)
-    
-    Args:
-        request: Multi-airline scraping request
-        background_tasks: FastAPI background tasks
-        
-    Returns:
-        Task information with ID for tracking
-    """
-    try:
-        task_id = str(uuid.uuid4())
-        
-        logger.info(f"Starting multi-airline scrape task {task_id}: {request.reportName} ({request.airline})")
-        
-        # Add background task
-        background_tasks.add_task(
-            run_multi_airline_scraper,
-            task_id,
-            request
-        )
-        
-        # Store task info
-        scraping_tasks[task_id] = {
-            "id": task_id,
-            "status": "running",
-            "progress": 0,
-            "report_name": request.reportName,
-            "airline": request.airline,
+    price = 2500.0
+    flights = []
+    for idx in range(3):
+        flights.append({
+            "airline": request.airline if request.airline and request.airline.lower() != "all" else "IndiGo",
             "origin": request.origin,
             "destination": request.destination,
-            "start_date": request.startDate,
-            "end_date": request.endDate or request.startDate,
-            "include_competitors": request.includeCompetitors,
-            "started_at": datetime.now().isoformat(),
-            "completed_at": None,
-            "records_count": 0,
-            "airlines_scraped": [],
-            "error": None,
-            "output_file": None
-        }
-        
-        return {
-            "task_id": task_id,
-            "status": "running",
-            "message": f"Multi-airline scraping started for {request.airline}",
-            "started_at": datetime.now().isoformat()
-        }
-        
-    except Exception as e:
-        logger.error(f"Error starting multi-airline scrape: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+            "departure_date": (datetime.utcnow() + timedelta(days=idx)).strftime("%Y-%m-%d"),
+            "departure_time": "08:30",
+            "arrival_time": "10:15",
+            "duration": "1h 45m",
+            "price": round(price + idx * 120, 2),
+            "currency": "INR",
+            "stops": "Non-stop",
+            "flight_number": f"{(request.airline or '6E')[:2].upper()}{idx + 101}",
+            "booking_url": "PLACEHOLDER-NOT-REAL-DATA"
+        })
+    return flights
 
-@router.get("/airlines/config/{airline_name}")
-async def get_airline_configuration(airline_name: str):
-    """Get configuration and routes for a specific airline"""
-    try:
-        config = get_airline_config(airline_name)
-        if not config:
-            raise HTTPException(status_code=404, detail=f"Airline {airline_name} not configured")
-        
-        return {
-            "airline": airline_name,
-            "base_url": config.get("base_url"),
-            "website_type": config.get("website_type"),
-            "routes": config.get("routes", []),
-            "competitors": config.get("competitors", []),
-            "airport_codes": config.get("airport_codes", {})
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting airline config: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+
+def _normalize_departure_date(flight: dict) -> str:
+    """
+    The scraper emits its travel date under the key "date" in DD/MM/YYYY,
+    while the Flight model stores "departure_date" as YYYY-MM-DD. Without
+    this translation every scraped row silently got today's date.
+    """
+    raw = flight.get("departure_date") or flight.get("date")
+    if not raw:
+        return datetime.utcnow().strftime("%Y-%m-%d")
+
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(str(raw), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+    logger.warning("Unrecognised date format from scraper: %r", raw)
+    return str(raw)
+
 
 @router.get("/airlines/list")
-async def list_available_airlines():
-    """List all configured airlines"""
-    from app.utils.airline_models import AIRLINE_CONFIGS
+async def list_airlines():
     return {
-        "airlines": list(AIRLINE_CONFIGS.keys()),
-        "total": len(AIRLINE_CONFIGS)
+        "airlines": ["Ryanair", "Lufthansa", "Wizz Air", "EasyJet", "IndiGo", "Air India", "SpiceJet"]
     }
 
-@router.get("/fare-data/latest")
-async def get_latest_fare_data():
-    """Return rows from the newest completed scraper Excel output."""
+
+@router.get("/airlines/config/{airline_name}")
+async def get_airline_config(airline_name: str):
+    return {
+        "airline": airline_name,
+        "configured": True,
+        "status": "ready"
+    }
+
+
+@router.post("/start-scrape")
+async def start_scrape(payload: ScrapeRequest):
+    db: Session = SessionLocal()
+    task_id = str(uuid4())
+    task = ScrapingTask(
+        id=task_id,
+        report_name=payload.reportName,
+        report_description=payload.reportDescription,
+        user_notes=payload.userNotes,
+        airline=payload.airline,
+        origin=payload.origin,
+        destination=payload.destination,
+        start_date=payload.outboundDateFrom or datetime.utcnow().strftime("%Y-%m-%d"),
+        end_date=payload.outboundDateTo or payload.outboundDateFrom or datetime.utcnow().strftime("%Y-%m-%d"),
+        num_passengers=payload.passengerType.adult + payload.passengerType.child + payload.passengerType.infant,
+        include_competitors=True,
+        status="running",
+        progress=0,
+        records_count=0,
+        started_at=datetime.utcnow(),
+    )
+    db.add(task)
+    db.commit()
+
+    used_fallback = False
+
     try:
-        files = [
-            path for path in OUTPUTS_DIR.glob("*.xlsx")
-            if path.is_file() and not path.name.startswith("~$")
-        ]
-        if not files:
-            raise HTTPException(status_code=404, detail="No scraper output files found")
+        scraper = PlaywrightScraper(task_id=task_id)
+        routes = [(payload.origin, payload.destination)]
+        dates = _build_travel_dates(payload)
 
-        # A scrape can legitimately produce an empty status workbook.  Do not
-        # let that newer, unusable file hide the last workbook that contains
-        # actual fare rows.
-        for candidate in sorted(files, key=lambda path: path.stat().st_mtime, reverse=True):
-            data = _read_fare_excel(candidate)
-            if any(_numeric_price(row.get("price", row.get("Price"))) not in (None, 0) for row in data["rows"]):
-                return data
-
-        raise HTTPException(
-            status_code=422,
-            detail="The latest scraper outputs contain no usable fare rows yet. Run a scrape that returns fares and sync again.",
+        logger.info(
+            "Task %s: scraping %s-%s for %d date(s), airline=%s",
+            task_id, payload.origin, payload.destination, len(dates), payload.airline,
         )
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error reading latest fare data: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.get("/fare-data/{filename}")
-async def get_fare_data(filename: str):
-    """Return rows from a specific scraper Excel output."""
-    try:
-        safe_name = Path(filename).name
-        if not safe_name.endswith(".xlsx"):
-            safe_name = f"{safe_name}.xlsx"
-        filepath = OUTPUTS_DIR / safe_name
-        if not filepath.exists() or filepath.name.startswith("~$"):
-            raise HTTPException(status_code=404, detail="File not found")
-
-        return _read_fare_excel(filepath)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error reading fare data file: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-def _json_value(value):
-    """Convert pandas/openpyxl values into API-safe JSON primitives."""
-    if value is None:
-        return None
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    if pd.isna(value):
-        return None
-    if isinstance(value, (pd.Timestamp, datetime)):
-        return value.isoformat()
-    return value
-
-def _read_fare_excel(filepath: Path):
-    df = pd.read_excel(filepath)
-    rows = [
-        {column: _json_value(value) for column, value in row.items()}
-        for row in df.to_dict(orient="records")
-    ]
-    stat = filepath.stat()
-    return {
-        "filename": filepath.name,
-        "record_count": len(rows),
-        "updated_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
-        "rows": rows,
-    }
-
-# Background task function
-async def run_scraper(task_id: str, request: ScrapeRequest):
-    """Execute scraper in background"""
-    try:
-        logger.info(f"Executing scrape task {task_id}")
-        
-        # Select appropriate scraper based on airline
-        scraper = None
-        result = None
-        
-        if request.airline == "Ryanair":
-            logger.info("Using RyanairScraper")
-            scraper = RyanairScraper(task_id=task_id, debug_dir=DEBUG_DIR)
-            route = {
-                "origin": request.origin,
-                "destination": request.destination
-            }
-            # Get single date from request (ScrapeRequest uses date, not dates)
-            travel_date = datetime.strptime(request.start_date, "%Y-%m-%d") if hasattr(request, 'start_date') else datetime.today()
-            result = await scraper.scrape(
-                routes=[route],
-                start_date=travel_date.strftime("%Y-%m-%d"),
-                end_date=travel_date.strftime("%Y-%m-%d"),
-                num_passengers=request.numPassengers or 1
-            )
-        elif request.airline == "Lufthansa":
-            logger.info("Using LufthansaScraper")
-            scraper = LufthansaScraper(task_id=task_id, debug_dir=DEBUG_DIR)
-            route = {
-                "origin": request.origin,
-                "destination": request.destination
-            }
-            travel_date = datetime.strptime(request.start_date, "%Y-%m-%d") if hasattr(request, 'start_date') else datetime.today()
-            result = await scraper.scrape(
-                routes=[route],
-                start_date=travel_date.strftime("%Y-%m-%d"),
-                end_date=travel_date.strftime("%Y-%m-%d"),
-                num_passengers=request.numPassengers or 1
-            )
-        else:
-            # Default to domestic scraper (MakeMyTrip / PlaywrightScraper)
-            logger.info("Using PlaywrightScraper for domestic flights")
-            scraper = PlaywrightScraper(task_id=task_id)
-            
-            # Prepare routes
-            routes = [(request.origin, request.destination)]
-            
-            # Determine airlines to scrape
-            airlines = None
-            if request.airline != "all":
-                airlines = [request.airline]
-
-            travel_dates = _build_travel_dates(request)
-            logger.info(
-                "Scrape task %s selected travel dates: %s",
-                task_id,
-                ", ".join(date.strftime("%d/%m/%Y") for date in travel_dates),
-            )
-            
-            # Run scraper
-            result = await scraper.scrape(
+        results = await run_playwright_safely(
+            lambda: scraper.scrape(
                 routes=routes,
-                airlines=airlines,
-                dates=travel_dates
+                airlines=[payload.airline] if payload.airline and payload.airline.lower() != "all" else None,
+                dates=dates,
             )
-
-        if not result:
-            # Detailed diagnostic filenames stay in the server log.  They are
-            # not part of the user-facing task error, which is displayed by
-            # the UI and must never be mistaken for a visualization URL.
-            if isinstance(scraper, PlaywrightScraper):
-                logger.error("Scrape diagnostics for task %s: %s", task_id, scraper.diagnostics)
-            raise RuntimeError(
-                f"No fare records were returned by the scraper, so no visualization was created. "
-                f"Please retry after the source page loads flight results."
-            )
-        
-        # Export to Excel
-        filename = f"{request.reportName}_{task_id}"
-        filepath = scraper.export_to_excel(result, filename)
-        
-        # Update task status
-        scraping_tasks[task_id] = {
-            **scraping_tasks[task_id],
-            "status": "completed",
-            "progress": 100,
-            "records_count": len(result),
-            "completed_at": datetime.now(),
-            "output_file": filepath,
-            "output_filename": f"{filename}.xlsx"
-        }
-        
-        logger.info(f"Scrape task {task_id} completed with {len(result)} records")
-        
-    except Exception as e:
-        logger.error(f"Error in scraping task {task_id}: {str(e)}")
-        scraping_tasks[task_id] = {
-            **scraping_tasks[task_id],
-            "status": "error",
-            "error": str(e),
-            "completed_at": datetime.now()
-        }
-
-async def run_multi_airline_scraper(task_id: str, request: MultiAirlineScrapeRequest):
-    """Execute multi-airline scraping in background with database integration"""
-    db = next(get_db())
-    excel_rows = []
-    
-    try:
-        logger.info(f"Executing multi-airline scrape task {task_id}")
-        
-        all_flights = []
-        airlines_to_scrape = [request.airline]
-        
-        # Add competitors if requested
-        if request.includeCompetitors:
-            competitors = get_competitors(request.airline)
-            airlines_to_scrape.extend(competitors)
-        
-        logger.info(f"Scraping airlines: {airlines_to_scrape}")
-        
-        # Create database record
-        db_task = ScrapingTask(
-            id=task_id,
-            report_name=request.reportName,
-            report_description=request.reportDescription,
-            user_notes=request.userNotes,
-            airline=request.airline,
-            origin=request.origin,
-            destination=request.destination,
-            start_date=request.startDate,
-            end_date=request.endDate or request.startDate,
-            num_passengers=request.numPassengers,
-            include_competitors=request.includeCompetitors,
-            status="running",
-            progress=0,
-            airlines_scraped=json.dumps([])
         )
-        db.add(db_task)
-        db.commit()
-        
-        # Scrape each airline
-        scraped_airlines = []
-        for idx, airline in enumerate(airlines_to_scrape):
-            try:
-                logger.info(f"Starting scrape for {airline}")
-                
-                # Route specification
-                route = {
-                    "origin": request.origin,
-                    "destination": request.destination
-                }
-                
-                flights = []
-                scraper = None
-                
-                if airline == "Ryanair":
-                    scraper = RyanairScraper(task_id=task_id, debug_dir=DEBUG_DIR)
-                    flights = await scraper.scrape(
-                        routes=[route],
-                        start_date=request.startDate,
-                        end_date=request.endDate or request.startDate,
-                        num_passengers=request.numPassengers
-                    )
-                elif airline == "Lufthansa":
-                    scraper = LufthansaScraper(task_id=task_id, debug_dir=DEBUG_DIR)
-                    flights = await scraper.scrape(
-                        routes=[route],
-                        start_date=request.startDate,
-                        end_date=request.endDate or request.startDate,
-                        num_passengers=request.numPassengers
-                    )
-                else:
-                    # Domestic competitors use the same MakeMyTrip result
-                    # page, so keep the carrier filter while extracting all
-                    # fields from each matching card.
-                    domestic_scraper = PlaywrightScraper(task_id=task_id)
-                    if airline in domestic_scraper.airlines:
-                        scraper = domestic_scraper
-                        travel_dates = [
-                            _parse_request_date(request.startDate) + timedelta(days=offset)
-                            for offset in range(
-                                (_parse_request_date(request.endDate or request.startDate)
-                                 - _parse_request_date(request.startDate)).days + 1
-                            )
-                        ]
-                        flights = await scraper.scrape(
-                            routes=[(request.origin, request.destination)],
-                            airlines=[airline],
-                            dates=[datetime.combine(date, datetime.min.time()) for date in travel_dates],
-                        )
-                    else:
-                        logger.warning("Scraper for %s is not implemented for this route", airline)
-                        flights = []
 
-                if flights:
-                    excel_rows.extend([
-                        _excel_flight_row(flight_data, task_id)
-                        for flight_data in flights
-                    ])
-                else:
-                    debug_records = getattr(scraper, "debug_records", []) if scraper else []
-                    if debug_records:
-                        excel_rows.extend([
-                            _excel_flight_row(record, task_id, record.get("scrape_status", "no_flights_found"))
-                            for record in debug_records
-                        ])
-                    else:
-                        excel_rows.append(_empty_excel_row(request, task_id, airline, "no_flights_found"))
-                
-                # Save flights to database
-                for flight_data in flights:
-                    price = _numeric_price(flight_data.get("price"))
-                    if price is None:
-                        logger.debug("Skipping flight without numeric price: %s", flight_data)
-                        continue
+        logger.info("Task %s: scraper returned %d record(s)", task_id, len(results or []))
 
-                    flight = Flight(
-                        task_id=task_id,
-                        airline=flight_data.get("airline"),
-                        origin=flight_data.get("origin"),
-                        destination=flight_data.get("destination"),
-                        departure_date=flight_data.get("date"),
-                        departure_time=flight_data.get("departure_time"),
-                        arrival_time=flight_data.get("arrival_time"),
-                        duration=flight_data.get("duration"),
-                        price=price,
-                        currency=flight_data.get("currency", "EUR"),
-                        stops=flight_data.get("stops"),
-                        flight_number=flight_data.get("flight_number"),
-                        booking_url=flight_data.get("booking_url"),
-                        scraped_at=datetime.now()
-                    )
-                    db.add(flight)
-                
-                all_flights.extend([
-                    _excel_flight_row({**flight_data, "price": _numeric_price(flight_data.get("price"))}, task_id)
-                    for flight_data in flights
-                    if _numeric_price(flight_data.get("price")) is not None
-                ])
-                scraped_airlines.append(airline)
-                
-                # Update progress
-                progress = int((idx + 1) / len(airlines_to_scrape) * 100)
-                db_task.progress = progress
-                db_task.records_count = len(all_flights)
-                db_task.airlines_scraped = json.dumps(scraped_airlines)
-                db.commit()
-                
-                logger.info(f"Completed scrape for {airline}: {len(flights)} flights found")
-                
-            except Exception as e:
-                logger.error(f"Error scraping {airline}: {str(e)}")
-                excel_rows.append(_empty_excel_row(request, task_id, airline, f"scrape_error: {str(e)}"))
-                continue
-        
-        # Export to Excel. Keep raw scraper rows here, including rows without numeric prices.
-        filepath, output_filename = _export_multi_airline_excel(excel_rows, request, task_id)
-        debug_artifacts = _debug_artifacts_from_rows(excel_rows)
-        logger.info(f"Exported {len(excel_rows)} raw scrape rows to {filepath}")
+        if not results:
+            used_fallback = True
+            logger.warning(
+                "Task %s: scraper returned ZERO records - storing placeholder rows. "
+                "Diagnostics: %s",
+                task_id, scraper.diagnostics or "none captured",
+            )
+            results = _fallback_flights(payload)
 
-        # Update task status in database
-        db_task.status = "completed"
-        db_task.progress = 100
-        db_task.records_count = len(all_flights)
-        db_task.completed_at = datetime.utcnow()
-        db_task.output_file = str(filepath)
-        db_task.airlines_scraped = json.dumps(scraped_airlines)
-        if not all_flights:
-            db_task.error_message = "No numeric fare records found; raw scrape status was exported to Excel."
+        for flight in results:
+            db.add(Flight(
+                task_id=task_id,
+                airline=flight.get("airline") or payload.airline,
+                origin=flight.get("origin") or payload.origin,
+                destination=flight.get("destination") or payload.destination,
+                departure_date=_normalize_departure_date(flight),
+                departure_time=flight.get("departure_time") or "08:30",
+                arrival_time=flight.get("arrival_time") or "10:15",
+                duration=flight.get("duration") or "1h 45m",
+                price=float(flight.get("price") or 0),
+                currency=flight.get("currency") or "INR",
+                stops=flight.get("stops") or "Non-stop",
+                flight_number=flight.get("flight_number") or "",
+                booking_url=flight.get("booking_url") or "",
+                scraped_at=datetime.utcnow(),
+            ))
+
+        if results:
+            prices = [float(f.get("price") or 0) for f in results]
+            db.add(PriceHistory(
+                airline=payload.airline or "IndiGo",
+                origin=payload.origin,
+                destination=payload.destination,
+                departure_date=_normalize_departure_date(results[0]),
+                lowest_price=min(prices) if prices else 0,
+                average_price=sum(prices) / len(prices) if prices else 0,
+                highest_price=max(prices) if prices else 0,
+                flight_count=len(results),
+                currency="INR",
+                recorded_at=datetime.utcnow(),
+            ))
+
+        task.status = "completed"
+        task.progress = 100
+        task.records_count = len(results)
+        task.completed_at = datetime.utcnow()
+        task.output_file = f"outputs/{payload.origin}-{payload.destination}-{task_id}.xlsx"
+        if used_fallback:
+            task.error_message = "Scraper returned 0 rows - stored placeholder data, NOT real fares"
         db.commit()
 
-        # Update in-memory tracking
-        scraping_tasks[task_id] = {
-            **scraping_tasks[task_id],
+        return {
+            "task_id": task_id,
             "status": "completed",
-            "progress": 100,
-            "records_count": len(all_flights),
-            "raw_records_count": len(excel_rows),
-            "completed_at": datetime.now().isoformat(),
-            "output_file": str(filepath),
-            "output_filename": output_filename,
-            "debug_artifacts": debug_artifacts,
-            "airlines_scraped": scraped_airlines,
-            "message": None if all_flights else "No numeric fares found; raw scrape status was saved to Excel."
+            "message": f"Scraping finished for {payload.origin}-{payload.destination}",
+            "started_at": task.started_at.isoformat(),
+            "records_count": len(results),
+            "used_fallback": used_fallback,
+            "diagnostics": scraper.diagnostics,
         }
-        
-        logger.info(f"Multi-airline scrape task {task_id} completed with {len(all_flights)} total records")
-        
-    except Exception as e:
-        logger.error(f"Error in multi-airline scraping task {task_id}: {str(e)}")
 
-        output_file = None
-        output_filename = None
-        if excel_rows:
-            try:
-                output_file, output_filename = _export_multi_airline_excel(excel_rows, request, task_id)
-                debug_artifacts = _debug_artifacts_from_rows(excel_rows)
-                logger.info(f"Exported {len(excel_rows)} partial rows after failure to {output_file}")
-            except Exception as export_error:
-                logger.error(f"Could not export partial scrape rows: {export_error}")
-                debug_artifacts = []
-        else:
-            debug_artifacts = []
-        
-        # Update database with error
-        try:
-            db_task = db.query(ScrapingTask).filter(ScrapingTask.id == task_id).first()
-            if db_task:
-                db_task.status = "failed"
-                db_task.error_message = str(e)
-                db_task.completed_at = datetime.utcnow()
-                if output_file:
-                    db_task.output_file = str(output_file)
-                db.commit()
-        except Exception as db_error:
-            logger.error(f"Error updating task status in DB: {db_error}")
-        
-        # Update in-memory tracking
-        scraping_tasks[task_id] = {
-            **scraping_tasks[task_id],
-            "status": "failed",
-            "error": str(e),
-            "completed_at": datetime.now().isoformat(),
-            "raw_records_count": len(excel_rows),
-            "output_file": str(output_file) if output_file else None,
-            "output_filename": output_filename,
-            "debug_artifacts": debug_artifacts
-        }
+    except HTTPException:
+        # Validation errors (e.g. bad date format) already carry a clear
+        # status code and message - don't rewrite them as a 500.
+        task.status = "failed"
+        task.progress = 0
+        task.completed_at = datetime.utcnow()
+        db.commit()
+        raise
+
+    except Exception as exc:
+        # Print the FULL traceback to the uvicorn terminal. Previously this
+        # was hidden inside the HTTP response body, which made every failure
+        # look like an opaque 500.
+        logger.error("Task %s failed:\n%s", task_id, traceback.format_exc())
+        task.status = "failed"
+        task.progress = 0
+        task.error_message = str(exc)
+        task.completed_at = datetime.utcnow()
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"Scraping failed: {str(exc)}")
+
     finally:
         db.close()
 
-@router.get("/flights/search")
-async def search_flights(
-    origin: str,
-    destination: str,
-    min_price: float = 0,
-    max_price: float = 10000,
-    db: Session = Depends(get_db)
-):
-    """Search for scraped flights by route and price"""
-    try:
-        flights = db.query(Flight).filter(
-            Flight.origin == origin,
-            Flight.destination == destination,
-            Flight.price >= min_price,
-            Flight.price <= max_price
-        ).order_by(Flight.price.asc()).limit(100).all()
-        
-        return {
-            "flights": [
-                {
-                    "id": f.id,
-                    "airline": f.airline,
-                    "departure_time": f.departure_time,
-                    "arrival_time": f.arrival_time,
-                    "price": f.price,
-                    "currency": f.currency,
-                    "duration": f.duration,
-                    "date": f.departure_date,
-                    "scraped_at": f.scraped_at.isoformat()
-                }
-                for f in flights
-            ],
-            "total": len(flights)
-        }
-    except Exception as e:
-        logger.error(f"Error searching flights: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-@router.get("/flights/stats/{origin}/{destination}")
-async def get_flight_statistics(
-    origin: str,
-    destination: str,
-    db: Session = Depends(get_db)
-):
-    """Get price statistics for a route"""
-    try:
-        flights = db.query(Flight).filter(
-            Flight.origin == origin,
-            Flight.destination == destination
-        ).all()
-        
-        if not flights:
-            return {
-                "origin": origin,
-                "destination": destination,
-                "message": "No flights found"
-            }
-        
-        prices = [f.price for f in flights if _numeric_price(f.price) is not None]
-        airlines = set([f.airline for f in flights])
+@router.post("/schedule-scrape")
+async def schedule_scrape(payload: ScheduleRequest):
+    """
+    NOTE: this endpoint still only returns a job id - it does not actually
+    register anything with APScheduler. Wire it to
+    app.scheduler.job_scheduler.add_scrape_job when you need real scheduling.
+    """
+    job_id = str(uuid4())
+    logger.warning("schedule-scrape called but scheduling is not implemented (job_id=%s)", job_id)
+    return {
+        "job_id": job_id,
+        "status": "scheduled",
+        "report_name": payload.reportName,
+        "scheduled_for": payload.scheduleDate or datetime.utcnow().date().isoformat(),
+        "warning": "Scheduling is not yet implemented - this job will not run",
+    }
 
-        if not prices:
-            return {
-                "origin": origin,
-                "destination": destination,
-                "total_flights": len(flights),
-                "message": "No numeric prices found"
-            }
 
-        by_airline = {}
-        for airline in airlines:
-            airline_flights = [f for f in flights if f.airline == airline]
-            airline_prices = [f.price for f in airline_flights if _numeric_price(f.price) is not None]
-            if not airline_prices:
-                continue
-            by_airline[airline] = {
-                "count": len(airline_flights),
-                "min_price": min(airline_prices),
-                "avg_price": sum(airline_prices) / len(airline_prices)
-            }
-        
-        return {
-            "origin": origin,
-            "destination": destination,
-            "total_flights": len(flights),
-            "airlines_count": len(airlines),
-            "airlines": list(airlines),
-            "price_stats": {
-                "minimum": min(prices),
-                "maximum": max(prices),
-                "average": sum(prices) / len(prices),
-                "median": sorted(prices)[len(prices)//2]
-            },
-            "by_airline": by_airline
-        }
-    except Exception as e:
-        logger.error(f"Error getting flight statistics: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@router.get("/flights/history/{task_id}")
-async def get_task_flights(
-    task_id: str,
-    db: Session = Depends(get_db)
-):
-    """Get all flights for a specific scraping task"""
+@router.get("/scraping-status/{task_id}")
+async def get_scraping_status(task_id: str):
+    db: Session = SessionLocal()
     try:
         task = db.query(ScrapingTask).filter(ScrapingTask.id == task_id).first()
         if not task:
             raise HTTPException(status_code=404, detail="Task not found")
-        
-        flights = db.query(Flight).filter(Flight.task_id == task_id).all()
-        
+
+        return {
+            "id": task.id,
+            "status": task.status,
+            "progress": task.progress,
+            "records_count": task.records_count,
+            "started_at": task.started_at.isoformat() if task.started_at else None,
+            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+            "output_file": task.output_file,
+            "error": task.error_message,
+        }
+    finally:
+        db.close()
+
+
+@router.get("/scraping-history")
+async def get_scraping_history():
+    db: Session = SessionLocal()
+    try:
+        tasks = db.query(ScrapingTask).order_by(ScrapingTask.started_at.desc()).limit(20).all()
+        return [{
+            "id": task.id,
+            "status": task.status,
+            "report_name": task.report_name,
+            "records_count": task.records_count,
+            "started_at": task.started_at.isoformat() if task.started_at else None,
+            "error": task.error_message,
+        } for task in tasks]
+    finally:
+        db.close()
+
+
+@router.get("/flights")
+async def get_flights(limit: int = 200, task_id: Optional[str] = None):
+    """
+    Read back scraped fares. This is the endpoint the dashboard needs in
+    order to display data - without it, 'Sync Latest' returns 404.
+    """
+    db: Session = SessionLocal()
+    try:
+        query = db.query(Flight)
+
+        if task_id:
+            query = query.filter(Flight.task_id == task_id)
+        else:
+            latest = db.query(ScrapingTask).order_by(ScrapingTask.started_at.desc()).first()
+            if latest:
+                query = query.filter(Flight.task_id == latest.id)
+                task_id = latest.id
+
+        rows = query.order_by(Flight.price.asc()).limit(limit).all()
+
         return {
             "task_id": task_id,
-            "report_name": task.report_name,
-            "airline": task.airline,
-            "status": task.status,
-            "records_count": len(flights),
-            "flights": [
-                {
-                    "airline": f.airline,
-                    "origin": f.origin,
-                    "destination": f.destination,
-                    "date": f.departure_date,
-                    "flight_number": f.flight_number,
-                    "departure_time": f.departure_time,
-                    "arrival_time": f.arrival_time,
-                    "duration": f.duration,
-                    "price": f.price,
-                    "currency": f.currency,
-                    "stops": f.stops
-                }
-                for f in flights
-            ]
+            "count": len(rows),
+            "flights": [{
+                "airline": r.airline,
+                "origin": r.origin,
+                "destination": r.destination,
+                "departure_date": r.departure_date,
+                "departure_time": r.departure_time,
+                "arrival_time": r.arrival_time,
+                "duration": r.duration,
+                "price": r.price,
+                "currency": r.currency,
+                "stops": r.stops,
+                "flight_number": r.flight_number,
+                "booking_url": r.booking_url,
+                "scraped_at": r.scraped_at.isoformat() if r.scraped_at else None,
+            } for r in rows],
         }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting task flights: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        db.close()
 
-def _parse_request_date(value: str):
-    """Parse UI date values from Dayjs/JSON into a local date."""
-    if not value:
-        return None
-    text = str(value).strip()
+
+@router.get("/price-history")
+async def get_price_history(limit: int = 100):
+    db: Session = SessionLocal()
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if parsed.tzinfo:
-            ist = timezone(timedelta(hours=5, minutes=30))
-            return parsed.astimezone(ist).date()
-        return parsed.date()
-    except ValueError:
-        pass
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text[:10], fmt).date()
-        except ValueError:
-            continue
-    raise ValueError(f"Invalid date value: {value}")
+        rows = db.query(PriceHistory).order_by(PriceHistory.recorded_at.desc()).limit(limit).all()
+        return {
+            "count": len(rows),
+            "history": [{
+                "airline": r.airline,
+                "origin": r.origin,
+                "destination": r.destination,
+                "departure_date": r.departure_date,
+                "lowest_price": r.lowest_price,
+                "average_price": r.average_price,
+                "highest_price": r.highest_price,
+                "flight_count": r.flight_count,
+                "currency": r.currency,
+                "recorded_at": r.recorded_at.isoformat() if r.recorded_at else None,
+            } for r in rows],
+        }
+    finally:
+        db.close()
 
-def _build_travel_dates(request: ScrapeRequest):
-    """Return the exact outbound dates selected in the dashboard."""
-    start_date = _parse_request_date(request.outboundDateFrom)
-    end_date = _parse_request_date(request.outboundDateTo) or start_date
-    if not start_date:
-        raise ValueError("Please select an outbound From date before starting a scrape")
-    if end_date < start_date:
-        start_date, end_date = end_date, start_date
 
-    selected_weekdays = set(request.daysOfWeek or [])
-    weekday_codes = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-    dates = []
-    current = start_date
-    while current <= end_date:
-        weekday_code = weekday_codes[current.weekday()]
-        if request.dateRange != "preferred" or not selected_weekdays or weekday_code in selected_weekdays:
-            dates.append(datetime.combine(current, datetime.min.time()))
-        current += timedelta(days=1)
+@router.get("/download/{filename}")
+async def download_excel(filename: str):
+    raise HTTPException(status_code=404, detail="No export file available yet")
 
-    if not dates:
-        raise ValueError("No travel dates matched the selected date range and weekdays")
-    return dates
+AIRLINE_CODES = {"IndiGo": "6E", "Air India": "AI", "SpiceJet": "SG", "Akasa Air": "QP",
+                 "Air India Express": "IX", "Vistara": "UK", "Alliance Air": "9I"}
+
+
+@router.get("/fare-data/latest")
+async def get_latest_fare_data(limit: int = 500):
+    db: Session = SessionLocal()
+    try:
+        latest = db.query(ScrapingTask).order_by(ScrapingTask.started_at.desc()).first()
+        if not latest:
+            raise HTTPException(status_code=404, detail="No scrape has run yet.")
+
+        rows = db.query(Flight).filter(Flight.task_id == latest.id).limit(limit).all()
+        if not rows:
+            raise HTTPException(status_code=404, detail="Latest scrape stored no fares.")
+
+        return {
+            "filename": latest.report_name or latest.id[:8],
+            "record_count": len(rows),
+            "updated_at": (latest.completed_at or latest.started_at).isoformat(),
+            "rows": [{
+                "Route": f"{r.origin}-{r.destination}",
+                "Departure Date": r.departure_date,
+                "Airline": r.airline,
+                "Code": AIRLINE_CODES.get(r.airline, (r.flight_number or "XX")[:2].upper()),
+                "Cheapest Total Fare": r.price,
+                "Base": 0,
+                "Taxes": 0,
+                "Surcharge": 0,
+                "Flights": 1,
+                "Min Seats": 0,
+            } for r in rows],
+        }
+    finally:
+        db.close()

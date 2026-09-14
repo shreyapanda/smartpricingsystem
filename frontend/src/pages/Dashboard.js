@@ -99,7 +99,11 @@ export default function Dashboard() {
   const handleScrapeNow = async () => {
     try {
       setLoading(true);
-      const response = await scraperService.startScrape(formData);
+      const response = await scraperService.startScrape({
+        ...formData,
+        outboundDateFrom: formData.outboundDateFrom?.format('YYYY-MM-DD') ?? null,
+        outboundDateTo: formData.outboundDateTo?.format('YYYY-MM-DD') ?? null,
+      });
       setSnackbar({
         open: true,
         message: 'Scraping started. The visualization will open when real data is ready.',
@@ -128,6 +132,8 @@ export default function Dashboard() {
       setLoading(true);
       const payload = {
         ...formData,
+        outboundDateFrom: formData.outboundDateFrom?.format('YYYY-MM-DD') ?? null,
+        outboundDateTo: formData.outboundDateTo?.format('YYYY-MM-DD') ?? null,
         ...scheduleData,
       };
       await scraperService.scheduleScrape(payload);

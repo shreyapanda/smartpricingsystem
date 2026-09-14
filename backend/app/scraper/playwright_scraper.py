@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from app.utils.logger import logger
 
-MIN_VALID_FARE_INR = 4000.0
+MIN_VALID_FARE_INR = 1000.0
 
 class PlaywrightScraper:
     def __init__(self, task_id: Optional[str] = None):
@@ -231,12 +231,12 @@ class PlaywrightScraper:
                 search_attempts += 1
                 try:
                     selectors = [
-                        "button:has-text(SEARCH)",
+                        'button:has-text("SEARCH")',
                         "button[type='submit']",
                         "a.widgetSearchBtn",
                         "div[role='button'][class*='search']",
                         ".searchBtn",
-                        "button:has-text(Search)",
+                        'button:has-text("Search")',
                         ".fswRevampedSearchButton",
                     ]
                     clicked = False
