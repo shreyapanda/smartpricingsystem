@@ -66,20 +66,20 @@ class PlaywrightScraper:
     ) -> List[dict]:
         """
         Scrape flight prices from MakeMyTrip
-        
+
         Args:
             routes: List of (origin, destination) tuples
             airlines: Specific airlines to scrape (None = all)
             days: Number of days to scrape when dates are not provided
             dates: Exact travel dates to scrape
-            
+
         Returns:
             List of flight records
         """
         all_data = []
         normalized_routes = self._normalize_routes(routes)
         flights_to_scrape = self._prepare_flights(normalized_routes, days=days, dates=dates)
-        
+
         async with async_playwright() as p:
             launch_options = {
                 "headless": False,
@@ -115,13 +115,13 @@ class PlaywrightScraper:
                 window.chrome = window.chrome || { runtime: {} };
                 """
             )
-            
+
             # MMT is sensitive to many parallel tabs and often never reaches networkidle.
             batch_size = 2
             for i in range(0, len(flights_to_scrape), batch_size):
                 batch = flights_to_scrape[i:i+batch_size]
                 logger.info(f"Processing batch {i//batch_size + 1} of {(len(flights_to_scrape)-1)//batch_size + 1}")
-                
+
                 tasks = [
                     self._scrape_route(
                         await context.new_page(),
@@ -133,12 +133,12 @@ class PlaywrightScraper:
                     )
                     for flight in batch
                 ]
-                
+
                 await asyncio.gather(*tasks, return_exceptions=True)
-            
+
             await context.close()
             await browser.close()
-        
+
         return all_data
 
     def _normalize_routes(self, routes: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
@@ -173,7 +173,7 @@ class PlaywrightScraper:
         if not travel_dates:
             today = datetime.today()
             travel_dates = [today + timedelta(days=day_offset) for day_offset in range(days)]
-        
+
         for origin, destination in routes:
             for travel_date in travel_dates:
                 flight_date = travel_date.strftime("%d/%m/%Y")
@@ -182,8 +182,21 @@ class PlaywrightScraper:
                     'destination': destination,
                     'date': flight_date
                 })
-        
+
         return flights
+
+    def _record_key(self, origin, dest, flight_date, code, airline, times, price):
+        """
+        Identity of a single real flight.
+
+        Deliberately excludes flight_number and arrival_time: both come from
+        regex parsing that frequently fails, and when flight_number came back
+        empty every near-identical row got its own key, so the same flight was
+        stored many times over. One airline cannot operate two different
+        flights leaving the same route at the same minute for the same fare,
+        so these five fields are enough to identify it.
+        """
+        return (origin, dest, flight_date, code or airline, times.get("departure"), price)
 
     async def _scrape_route(
         self,
@@ -197,9 +210,9 @@ class PlaywrightScraper:
         """Scrape a single route"""
         try:
             url = f"{self.base_url}?itinerary={origin}-{dest}-{flight_date}&tripType=O&paxType=A-1_C-0_I-0&intl=false&cabinClass=E"
-            
+
             logger.info(f"Loading {origin}-{dest} {flight_date}")
-            
+
             # Navigate with longer timeout for slow MakeMyTrip
             try:
                 await page.goto(url, timeout=120000, wait_until="domcontentloaded")
@@ -208,9 +221,9 @@ class PlaywrightScraper:
                 logger.warning(f"Page load timeout or error for {origin}-{dest}: {e}")
                 # Continue anyway, sometimes content loads after timeout
                 pass
-            
+
             await page.wait_for_timeout(5000)
-            
+
             # Close popup if present
             try:
                 close_button = page.locator("button[data-cy='closeModal']").first
@@ -284,11 +297,11 @@ class PlaywrightScraper:
 
             # Try multiple strategies to find flights on MakeMyTrip
             selectors = await self._detect_flight_card_selector(page, origin, dest, flight_date)
-            
+
             if not selectors:
                 logger.error(f"No flight card selectors matched for {origin}-{dest} {flight_date}")
                 await self._capture_diagnostic(page, origin, dest, flight_date, "flight_cards_not_loaded")
-                
+
                 # Log page content for debugging
                 try:
                     page_content = await page.content()
@@ -298,7 +311,7 @@ class PlaywrightScraper:
                         logger.info(f"MakeMyTrip shows no flights available for {origin}-{dest} {flight_date}")
                 except Exception as e:
                     logger.debug(f"Could not capture page content: {e}")
-                
+
                 return
 
             records = {}
@@ -371,9 +384,9 @@ class PlaywrightScraper:
                 dest,
                 flight_date,
             )
-            
+
             await page.close()
-            
+
         except Exception as e:
             logger.error(f"Error scraping {origin}-{dest}: {str(e)}")
             try:
@@ -470,16 +483,7 @@ class PlaywrightScraper:
                     filtered_count += 1
                     continue
 
-                record_key = (
-                    origin,
-                    dest,
-                    flight_date,
-                    code or airline,
-                    flight_number or "",
-                    times.get("departure"),
-                    times.get("arrival"),
-                    price,
-                )
+                record_key = self._record_key(origin, dest, flight_date, code, airline, times, price)
                 if record_key in records:
                     filtered_count += 1
                     continue
@@ -559,14 +563,14 @@ class PlaywrightScraper:
         """Extract airline name from flight text - case insensitive"""
         if not text:
             return None
-        
+
         text_lower = text.lower()
-        
+
         # Exact matches first
         for airline in self.airlines:
             if airline.lower() in text_lower:
                 return airline
-        
+
         # Airline codes are usually present in the flight number even when
         # the card does not render the carrier name as text.
         abbrev_map = {
@@ -580,11 +584,11 @@ class PlaywrightScraper:
             "s5": "Star Air",
             "ic": "Fly91",
         }
-        
+
         for abbrev, airline in abbrev_map.items():
             if re.search(rf"(?<![a-z0-9]){re.escape(abbrev)}(?=\s*[-/]?\s*\d{{3,5}}|\b)", text_lower):
                 return airline
-        
+
         logger.debug(f"Could not extract airline from text: {text[:100]}")
         return None
 
@@ -592,7 +596,7 @@ class PlaywrightScraper:
         """Extract price from flight text - handles multiple formats"""
         if not text:
             return None
-        
+
         try:
             price_text = re.sub(
                 r"(?<![A-Z0-9])(?:[A-Z]{2}|[A-Z][0-9]|[0-9][A-Z])\s*[-/]?\s*\d{3,5}(?!\d)",
@@ -716,12 +720,16 @@ class PlaywrightScraper:
                 elements = await page.query_selector_all(selector)
                 if elements:
                     detected.append(selector)
-                    logger.info(f"Detected flight cards using selector: {selector}")
             except Exception as e:
                 logger.debug(f"Selector check failed {selector}: {e}")
 
         if detected:
-            return ", ".join(detected)
+            # Only the FIRST (most specific) match is used. Joining every
+            # matching selector scraped parent containers alongside the flight
+            # cards nested inside them, which is what produced hundreds of
+            # near-duplicate rows and cross-airline price collisions.
+            logger.info("Selector candidates: %s | using: %s", detected, detected[0])
+            return detected[0]
 
         try:
             selector = await self._detect_via_javascript(page)
@@ -768,12 +776,12 @@ class PlaywrightScraper:
                             return candidates.length > 5 ? 'generic-card' : null;
                         }
                     ];
-                    
+
                     for (const strategy of strategies) {
                         const result = strategy();
                         if (result) return result;
                     }
-                    
+
                     return null;
                 }
                 """
@@ -790,21 +798,21 @@ class PlaywrightScraper:
                 """
                 () => {
                     const flights = [];
-                    
+
                     // Strategy 1: Look for common flight card containers
                     const containers = document.querySelectorAll(
                         'div[class*="card"], div[class*="flight"], article, li[class*="item"], ' +
                         'div[role="listitem"], [data-testid*="flight"]'
                     );
-                    
+
                     for (const container of containers) {
                         const text = container.textContent;
-                        
+
                         // Must contain time pattern (HH:MM) and price pattern
                         const hasTime = /\\d{2}:\\d{2}/.test(text);
                         const hasPrice = /[₹£€$]|\\d{3,}/.test(text);
                         const hasAirline = /IndiGo|Air India|SpiceJet|Akasa|Vistara|Alliance Air|Star Air|Fly91/i.test(text);
-                        
+
                         if (hasTime && hasPrice && hasAirline) {
                             flights.push({
                                 text: text.trim(),
@@ -812,18 +820,18 @@ class PlaywrightScraper:
                             });
                         }
                     }
-                    
+
                     return flights;
                 }
                 """
             )
-            
+
             logger.info(f"JavaScript extraction found {len(flights_data)} potential flights for {origin}-{dest}")
-            
+
             added = 0
             for flight_data in flights_data:
                 text = flight_data.get("text", "")
-                
+
                 try:
                     airline = self._extract_airline(text)
                     times = self._extract_times(text)
@@ -844,16 +852,7 @@ class PlaywrightScraper:
                     if airlines and airline not in airlines and code not in airlines:
                         continue
 
-                    record_key = (
-                        origin,
-                        dest,
-                        flight_date,
-                        code or airline,
-                        flight_number or "",
-                        times.get("departure"),
-                        times.get("arrival"),
-                        price,
-                    )
+                    record_key = self._record_key(origin, dest, flight_date, code, airline, times, price)
 
                     if record_key not in records:
                         records[record_key] = {
@@ -873,14 +872,14 @@ class PlaywrightScraper:
                         }
                         added += 1
                         logger.debug(f"Added via JS: {airline} {times.get('departure')}-{times.get('arrival')} ₹{price}")
-                
+
                 except Exception as e:
                     logger.debug(f"Error processing JS flight: {e}")
                     continue
-            
+
             logger.info(f"JavaScript extraction added {added} flights to records")
             return added
-        
+
         except Exception as e:
             logger.error(f"JavaScript flight extraction failed: {e}")
             return 0
@@ -898,7 +897,7 @@ class PlaywrightScraper:
                 "flight_number", "booking_url", "page_title", "flight_card_count",
                 "debug_screenshot", "debug_html", "scraped_at",
             ]
-            
+
             # Normalize data rows to match schema
             rows = []
             for flight_data in data:
@@ -924,14 +923,14 @@ class PlaywrightScraper:
                     "scraped_at": flight_data.get("scraped_at") or datetime.today().isoformat(),
                 }
                 rows.append(row)
-            
+
             df = pd.DataFrame(rows, columns=columns)
-            
+
             # Create output directory
             os.makedirs("outputs", exist_ok=True)
-            
+
             filepath = f"outputs/{filename}.xlsx"
-            
+
             with pd.ExcelWriter(filepath, engine='openpyxl') as writer:
                 df.to_excel(writer, sheet_name="Flights", index=False)
 
@@ -941,10 +940,10 @@ class PlaywrightScraper:
                 raise RuntimeError(
                     f"Excel validation failed: wrote {len(data)} scraped rows but read back {len(saved)} rows"
                 )
-            
+
             logger.info(f"Data exported to {filepath}")
             return filepath
-            
+
         except Exception as e:
             logger.error(f"Error exporting to Excel: {str(e)}")
             raise
